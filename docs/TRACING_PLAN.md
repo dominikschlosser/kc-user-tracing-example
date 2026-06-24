@@ -1,9 +1,99 @@
 # Tracing Keycloak Login & Step-Up Flows with OpenTelemetry
 
-**Audience:** engineers / architects familiar with OIDC and basic OpenTelemetry.
+**Audience:** engineers / architects familiar with OIDC. OpenTelemetry is explained from
+first principles in §0, so no prior tracing experience is assumed.
 **Goal:** make every login and step-up flow — across multiple client apps, multi-step
 authentication, and delegated 3rd-party IdPs (bundID) — observable as OpenTelemetry
 traces, including who failed, where, and why.
+
+---
+
+## 0. OpenTelemetry in five minutes
+
+Skip to §1 if you already know traces, spans, and `traceparent`.
+
+### The problem it solves
+
+One user action — a login — touches many pieces of work: several HTTP requests, database
+queries, an external identity provider, a token exchange. **Logs** tell you *what*
+happened in each piece, but not that they belong to the *same* login. **Distributed
+tracing** ties them together into one timeline you can read top to bottom.
+
+### Span — one unit of work
+
+A **span** is a single operation with a name, a start and end time (so, a duration), a
+status (`OK` / `ERROR`), and a bag of **attributes** (key/value data you attach, e.g.
+`enduser.id=alice`, `kc.client_id=demo-app`). It can also carry timestamped **span
+events** (e.g. "login.failed"). Think of one span = one row in a timeline.
+
+### Trace — a tree of spans
+
+A **trace** is all the spans for one end-to-end operation, linked into a tree. One **root
+span** (the overall request) has **child spans** (the sub-operations), which have their own
+children. Rendered, it looks like this:
+
+```
+keycloak.login_flow                 [root]   the whole login  (~315 ms)
+├─ kc.auth.step  username_password  [OK]   one step — user think-time (269 ms)
+├─ kc.idp.callback  bundid          [OK]   excursion to external IdP (42 ms)
+└─ kc.login.result  success         [OK]   outcome (1 ms)
+```
+
+Indentation shows nesting: the root represents the whole login and the children are its
+sub-operations, each with its own duration and status. This is exactly the view you get in
+Grafana/Tempo (where durations are drawn as horizontal bars on a time axis).
+
+### How spans know they belong together — the span context
+
+Every span carries a **span context**: a **trace id** (32 hex chars, shared by every span
+in the trace) and a **span id** (16 hex chars, unique to that span). A child records its
+parent's span id, so the backend can rebuild the tree. Same `trace_id` ⇒ same trace.
+
+### Crossing a boundary — context propagation and `traceparent`
+
+Within one process the SDK passes the context implicitly. To continue the *same* trace in
+**another** service, the caller must send the context over the wire. The standard
+(W3C Trace Context) puts it in an HTTP header:
+
+```
+traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+             ┬  ╰──────────────┴───────────────╯ ╰──────┴───────╯ ┬
+          version          trace id                  span id    flags
+```
+
+(`version` = `00`; `flags` = `01` meaning sampled.)
+
+The receiving service reads `traceparent`, creates its spans as children of that context,
+and the two services' spans land in **one** trace. **This is the linchpin of the whole
+design:** server-to-server calls forward `traceparent` automatically, but a **browser
+redirect does not** — the browser starts a fresh navigation and sends no such header. That
+single fact is why §1 splits the world into back-channel (auto-connected) and front-channel
+(must be correlated by hand).
+
+### Sampling
+
+Tracing everything is expensive, so a **sampler** decides which traces to keep
+(e.g. "10% of traffic", or "always"). Relevant later: we keep **100% of auth flows** so no
+individual login is lost (§10a).
+
+### The pipeline
+
+```
+app / Keycloak  ──OTLP──►  Tempo / Jaeger  ──►  Grafana
+ (makes spans)             (stores traces)      (view)
+```
+
+(An OpenTelemetry **Collector** can sit between the apps and the backend for batching,
+redaction, or routing — optional, and we don't use one here.)
+
+Apps and Keycloak create spans and **export** them (over the OTLP protocol) to a trace
+**backend** (Tempo or Jaeger), which Grafana queries. A **Collector** in the middle is
+optional (batching, redaction, routing) — we don't need one. Metrics (counts, rates) are a
+separate signal that goes to **Prometheus**; traces and metrics meet again in Grafana.
+
+That's the whole vocabulary the rest of this document uses: **span**, **trace**, **trace
+id / span id**, **attributes**, **status**, **`traceparent`/propagation**, **sampling**,
+**exporter/backend**.
 
 ---
 
@@ -99,15 +189,15 @@ Tempo. Add a Collector later only for fan-out, redaction, or tail-sampling.
 ## 4. Identifier model — what correlates what
 
 ```
-            ┌─────────────── front-channel (browser) ───────────────┐
-            │                                                        │
-  app span ──(state, opaque)──►  Keycloak login flow trace  ──(state)──► app callback span
-            │                          │                                     │
-            │              LOGIN event: bridge state ↔ sid                    │
-            │                          │                                     │
-            └──────────── post-login (back-channel) ────────────────────────┘
+  front-channel (browser redirect):
+
+    app  ──(state, opaque)──►  Keycloak login flow  ──(state)──►  app callback
                                        │
-                          app span ──(sid claim)──► KC userinfo/refresh/logout spans
+                            LOGIN event: bridge  state ↔ sid
+                                       │
+  back-channel (after login):          ▼
+
+    app  ──(sid claim)──►  Keycloak  userinfo / refresh / logout
 ```
 
 | Identifier | Span attribute | Lifetime | Visible to app? | Role |
@@ -149,21 +239,20 @@ first request; child step spans in later requests reference it by context. The r
 ### 5.2 Span tree — successful multi-step login (with bundID)
 
 ```
-TRACE  login_flow (client_id=web-portal, flow.type=browser_login)        ── ~30s wall clock
+login_flow   client=web-portal  flow=browser_login
 │
-├─ kc.auth.step  username_password      [OK]   enduser.id set once user resolved
-├─ kc.auth.step  otp                     [OK]
-├─ kc.auth.step  webauthn (passkey)      [OK]
+├─ kc.auth.step  username_password   [OK]   enduser.id set once user resolved
+├─ kc.auth.step  otp                 [OK]
+├─ kc.auth.step  webauthn (passkey)  [OK]
 │
-├─ kc.idp.redirect  bundid               [OK]   ← front-channel out; span ends at redirect
-│        ⋯⋯⋯ user is on bundID's pages (the "leave screen") ⋯⋯⋯   ← visible time gap
-├─ kc.idp.callback  bundid               [OK]
-│   └─ HTTP POST bundid/token            [OK]   ← NATIVE outgoing brokerage span (back-channel)
+├─ kc.idp.redirect  bundid           [OK]   front-channel out; ends at redirect
+│      ⋯ user on bundID — the "leave screen" ⋯
+├─ kc.idp.callback  bundid           [OK]
+│   └─ HTTP POST bundid/token        [OK]   native back-channel span
 │
-├─ kc.auth.step  idp_review_profile      [OK]
-├─ kc.auth.step  consent                 [OK]
-│
-└─ kc.login.result  success              [OK]   enduser.id, kc.session.sid, kc.login.bridge
+├─ kc.auth.step  idp_review_profile  [OK]
+├─ kc.auth.step  consent             [OK]
+└─ kc.login.result  success          [OK]   enduser.id, sid, kc.login.bridge
 ```
 
 The "bundID leave screen" time is simply the gap between `kc.idp.redirect` ending and
@@ -172,12 +261,10 @@ The "bundID leave screen" time is simply the gap between `kc.idp.redirect` endin
 ### 5.3 Span tree — failure where the user IS known (wrong password)
 
 ```
-TRACE  login_flow (client_id=mobile-bff, flow.type=browser_login)
+login_flow   client=mobile-bff  flow=browser_login
 │
-├─ kc.auth.step  username_password   [ERROR]  enduser.id=U123  kc.login.error=invalid_user_credentials
-│
-└─ kc.login.result  error            [ERROR]  enduser.id=U123  kc.login.error=invalid_user_credentials
-                                              (no kc.session.sid — none is issued on failure)
+├─ kc.auth.step  username_password  [ERROR]   enduser.id=U123  error=invalid_user_credentials
+└─ kc.login.result  error           [ERROR]   enduser.id=U123  (no sid — none issued on failure)
 ```
 
 The user resolved (existing account), so `enduser.id` is present even though auth failed.
@@ -186,19 +273,18 @@ Correlation is on `kc.login.correlation_id` (= `state`); there is no `sid`.
 ### 5.4 Span tree — user not found
 
 ```
-TRACE  login_flow
-└─ kc.auth.step  username_password   [ERROR]  kc.username="bob"  kc.login.error=user_not_found
-                                              (enduser.id absent — no such user)
+login_flow
+└─ kc.auth.step  username_password  [ERROR]   kc.username=bob  error=user_not_found  (no enduser.id)
 ```
 
 ### 5.5 Span tree — step-up authentication (already logged in, app demands higher LoA)
 
 ```
-TRACE  login_flow (client_id=web-portal, flow.type=step_up, kc.login.acr="urn:...:loa2")
-│                                          kc.session.sid = <same session as original login>
-├─ kc.auth.step  conditional_loa     [OK]
-├─ kc.auth.step  otp                 [OK]
-└─ kc.login.result  success          [OK]  kc.login.acr satisfied
+login_flow   client=web-portal  flow=step_up  acr=loa2
+│      (kc.session.sid = same session as the original login)
+├─ kc.auth.step  conditional_loa  [OK]
+├─ kc.auth.step  otp              [OK]
+└─ kc.login.result  success       [OK]   kc.login.acr satisfied
 ```
 
 A step-up is a fresh authorize request (new `state`, new flow trace) that reuses the
@@ -374,9 +460,20 @@ happened?"* This design supports it directly, **provided sampling and retention 
 for it**:
 
 ```
-# the exact query — both attributes are on the same span (kc.login.result / resolved step)
+# canonical: one span per login. kc.login.result is the single per-login record.
+{ name = "kc.login.result" && span.enduser.id = "U123" }
+
+# equivalent broad form (client_id + enduser.id co-locate only on kc.login.result)
 { span.kc.client_id = "web-portal" && span.enduser.id = "U123" }
 ```
+
+A login is still a **tree of many spans** — the flow root, one `kc.auth.step` per
+authenticator (username/password, OTP, passkey, consent…), optional IdP spans, and the
+result. `kc.login.result` is simply the **single outcome node** of that tree, emitted once
+per login, so it is the right span to *list/count logins by* without the same login
+appearing several times. Open a result row and you see its whole multi-step tree. The
+per-step spans are untouched — query them directly, e.g.
+`{ span.kc.auth.step = "otp" && span.kc.auth.step.result = "failed" }`.
 …run over a time window around 09:40. The match returns the whole flow trace, so you see
 every step, the failing one, and the error reason.
 

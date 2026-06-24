@@ -1,9 +1,12 @@
 package com.example.keycloak.tracing;
 
 import io.opentelemetry.api.trace.Span;
+import io.opentelemetry.api.trace.StatusCode;
 import org.jboss.logging.Logger;
 import org.keycloak.authentication.AuthenticationFlowContext;
+import org.keycloak.authentication.FlowStatus;
 import org.keycloak.authentication.authenticators.browser.UsernamePasswordForm;
+import org.keycloak.models.UserModel;
 import org.keycloak.sessions.AuthenticationSessionModel;
 
 import java.time.Instant;
@@ -47,6 +50,14 @@ public class TracingUsernamePasswordForm extends UsernamePasswordForm {
         }
     }
 
+    private String submittedUsername(AuthenticationFlowContext context) {
+        try {
+            return context.getHttpRequest().getDecodedFormParameters().getFirst("username");
+        } catch (RuntimeException e) {
+            return null;
+        }
+    }
+
     private long readStart(AuthenticationFlowContext context) {
         try {
             String note = context.getAuthenticationSession().getAuthNote(NOTE_START);
@@ -71,14 +82,36 @@ public class TracingUsernamePasswordForm extends UsernamePasswordForm {
                     .startSpan();
 
             step.setAttribute(TracingAttributes.ATTR_STEP, STEP_NAME);
-            if (authSession.getClient() != null) {
-                step.setAttribute(TracingAttributes.ATTR_CLIENT, authSession.getClient().getClientId());
+            // Note: client_id is intentionally NOT set here — it lives on the flow root and
+            // the kc.login.result span. Keeping it off the step keeps the forensic query
+            // ({ client_id && enduser.id }) resolving to one span (the result) per login.
+
+            // Identify the subject even on failure. On a wrong password Keycloak clears the
+            // user from both the context and the auth session, so as a last resort we resolve
+            // the submitted username — giving a known-user failure its enduser.id, while an
+            // unknown user stays unresolved (id absent, username still shown).
+            UserModel user = context.getUser();
+            if (user == null) {
+                user = authSession.getAuthenticatedUser();
             }
-            // Set the subject once the user has been resolved (present even if the
-            // password was wrong, absent if the username matched no user).
-            if (context.getUser() != null) {
-                step.setAttribute(TracingAttributes.ATTR_ENDUSER_ID, context.getUser().getId());
-                step.setAttribute(TracingAttributes.ATTR_USERNAME, context.getUser().getUsername());
+            String submitted = submittedUsername(context);
+            if (user == null && submitted != null) {
+                user = context.getSession().users().getUserByUsername(context.getRealm(), submitted);
+            }
+            if (user != null) {
+                step.setAttribute(TracingAttributes.ATTR_ENDUSER_ID, user.getId());
+                step.setAttribute(TracingAttributes.ATTR_USERNAME, user.getUsername());
+            } else if (submitted != null) {
+                step.setAttribute(TracingAttributes.ATTR_USERNAME, submitted);
+            }
+
+            // Mark the step's outcome so a failed interactive login is visible in the tree.
+            FlowStatus status = context.getStatus();
+            if (status == FlowStatus.SUCCESS) {
+                step.setAttribute(TracingAttributes.ATTR_STEP_RESULT, "success");
+            } else {
+                step.setAttribute(TracingAttributes.ATTR_STEP_RESULT, "failed");
+                step.setStatus(StatusCode.ERROR, status != null ? status.name() : "failed");
             }
             step.end();
         } catch (RuntimeException e) {

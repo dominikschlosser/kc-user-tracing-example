@@ -1,7 +1,5 @@
 package com.example.keycloak.tracing;
 
-import io.opentelemetry.api.common.AttributeKey;
-import io.opentelemetry.api.common.Attributes;
 import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.api.trace.StatusCode;
 import org.jboss.logging.Logger;
@@ -12,7 +10,6 @@ import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.RealmModel;
 import org.keycloak.models.UserSessionModel;
 import org.keycloak.sessions.AuthenticationSessionModel;
-import org.keycloak.tracing.TracingProvider;
 
 import java.util.Map;
 
@@ -64,7 +61,10 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         String sid = event.getSessionId();
         String[] flow = flowIds(event);
 
-        // Result span inside the flow trace.
+        // ONE canonical per-login span. It is the single thing to query for "list logins"
+        // (by name = kc.login.result). It sits in the flow trace when one exists (browser
+        // flow), otherwise nests in the current request trace (e.g. direct grant). We do
+        // not also tag the native request span, so a login is never counted twice.
         Span result = TracingFlow
                 .childBuilder(session, TracingAttributes.SPAN_RESULT, flow[0], flow[1])
                 .startSpan();
@@ -73,17 +73,6 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         setIf(result, TracingAttributes.ATTR_SID, sid);
         result.setStatus(StatusCode.OK);
         result.end();
-
-        // Bridge on the native request span: state <-> sid, queryable in the native trace.
-        Span native_ = currentSpan();
-        if (native_ != null) {
-            tagCommon(native_, event);
-            setIf(native_, TracingAttributes.ATTR_CORRELATION_ID, correlationId);
-            setIf(native_, TracingAttributes.ATTR_SID, sid);
-            native_.addEvent("kc.login.bridge", Attributes.of(
-                    AttributeKey.stringKey(TracingAttributes.ATTR_CORRELATION_ID), nz(correlationId),
-                    AttributeKey.stringKey(TracingAttributes.ATTR_SID), nz(sid)));
-        }
     }
 
     private void handleLoginError(Event event) {
@@ -100,19 +89,13 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         result.setAttribute(TracingAttributes.ATTR_ERROR, error);
         result.setStatus(StatusCode.ERROR, error);
         result.end();
-
-        Span native_ = currentSpan();
-        if (native_ != null) {
-            tagCommon(native_, event);
-            setIf(native_, TracingAttributes.ATTR_CORRELATION_ID, correlationId);
-            native_.setAttribute(TracingAttributes.ATTR_ERROR, error);
-            native_.addEvent("kc.login.failed");
-            native_.setStatus(StatusCode.ERROR, error);
-        }
     }
 
     private void handleIdpCallback(Event event) {
         String[] flow = flowIds(event);
+        if (!hasFlow(flow)) {
+            return;
+        }
         String alias = detail(event, "identity_provider");
 
         Span idp = TracingFlow
@@ -121,6 +104,12 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         tagCommon(idp, event);
         setIf(idp, TracingAttributes.ATTR_IDP_ALIAS, alias);
         idp.end();
+    }
+
+    private static boolean hasFlow(String[] flow) {
+        return flow != null && flow.length == 2
+                && flow[0] != null && !flow[0].isBlank()
+                && flow[1] != null && !flow[1].isBlank();
     }
 
     private void tagCommon(Span span, Event event) {
@@ -195,12 +184,6 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         return realmId != null ? session.realms().getRealm(realmId) : null;
     }
 
-    private Span currentSpan() {
-        TracingProvider tracing = session.getProvider(TracingProvider.class);
-        Span span = tracing.getCurrentSpan();
-        return (span != null && span.isRecording()) ? span : null;
-    }
-
     private static String detail(Event event, String key) {
         Map<String, String> d = event.getDetails();
         return d != null ? d.get(key) : null;
@@ -210,10 +193,6 @@ public class TracingEventListenerProvider implements EventListenerProvider {
         if (value != null && !value.isBlank()) {
             span.setAttribute(key, value);
         }
-    }
-
-    private static String nz(String value) {
-        return value != null ? value : "";
     }
 
     @Override
