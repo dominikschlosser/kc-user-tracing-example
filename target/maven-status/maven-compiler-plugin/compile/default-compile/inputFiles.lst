@@ -1,0 +1,8 @@
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingAttributes.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingCorrelationAuthenticator.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingCorrelationAuthenticatorFactory.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingEventListenerProvider.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingEventListenerProviderFactory.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingFlow.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingUsernamePasswordForm.java
+/Users/dominik/projects/user-tracing-example/src/main/java/com/example/keycloak/tracing/TracingUsernamePasswordFormFactory.java

@@ -1,0 +1,62 @@
+# Runnable tracing stack: Keycloak 26.x -> Tempo (traces) + Grafana.
+# No OpenTelemetry Collector: Keycloak exports OTLP straight to Tempo.
+#
+#   1) mvn -q clean package         (produces target/keycloak-tracing-extension.jar)
+#   2) docker compose up -d
+#   3) generate logins (see README "Generate some logins")
+#   4) Grafana http://localhost:3000 -> Explore -> Tempo -> run a TraceQL query
+#
+# Admin console http://localhost:8080 (admin/admin). Realm "demo", user alice/alice.
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:${KEYCLOAK_VERSION:-26.6.3}
+    command:
+      - start-dev
+      - --import-realm
+      # --- tracing (traces -> Tempo via OTLP/gRPC) ---
+      - --tracing-enabled=true
+      - --tracing-endpoint=http://tempo:4317
+      - --tracing-protocol=grpc
+      - --tracing-sampler-type=always_on        # 100% in dev so every login shows up
+      - --tracing-service-name=keycloak
+      # --- metrics (login / login-failure counters for Prometheus) ---
+      - --metrics-enabled=true
+      - --event-metrics-user-enabled=true
+      - --event-metrics-user-tags=realm,idp,clientId
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+    ports:
+      - "8080:8080"
+      - "9000:9000"   # management port: /metrics and /health
+    volumes:
+      # The built SPI jar (event listener + authenticators).
+      - ./target/keycloak-tracing-extension.jar:/opt/keycloak/providers/keycloak-tracing-extension.jar:ro
+      # Pre-configured realm: tracing-events listener enabled, user alice, demo-app client.
+      - ./deploy/realm-demo.json:/opt/keycloak/data/import/realm-demo.json:ro
+    depends_on:
+      - tempo
+
+  tempo:
+    image: grafana/tempo:2.6.1
+    command: ["-config.file=/etc/tempo.yaml"]
+    volumes:
+      - ./deploy/tempo.yaml:/etc/tempo.yaml:ro
+    ports:
+      - "3200:3200"   # Tempo query API
+      - "4317:4317"   # OTLP gRPC ingest
+
+  grafana:
+    image: grafana/grafana:11.3.0
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      # Open Explore on Tempo by default.
+      GF_FEATURE_TOGGLES_ENABLE: "traceqlEditor"
+    volumes:
+      - ./deploy/grafana-datasources.yaml:/etc/grafana/provisioning/datasources/datasources.yaml:ro
+    ports:
+      - "3000:3000"
+    depends_on:
+      - tempo

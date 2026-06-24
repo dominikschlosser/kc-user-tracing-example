@@ -1,0 +1,34 @@
+{
+  "realm": "demo",
+  "enabled": true,
+  "sslRequired": "none",
+  "eventsEnabled": true,
+  "eventsListeners": ["jboss-logging", "tracing-events"],
+  "adminEventsEnabled": false,
+  "loginWithEmailAllowed": true,
+  "users": [
+    {
+      "username": "alice",
+      "enabled": true,
+      "emailVerified": true,
+      "firstName": "Alice",
+      "lastName": "Example",
+      "email": "alice@example.com",
+      "credentials": [
+        { "type": "password", "value": "alice", "temporary": false }
+      ]
+    }
+  ],
+  "clients": [
+    {
+      "clientId": "demo-app",
+      "name": "Demo App",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "redirectUris": ["*"],
+      "webOrigins": ["*"]
+    }
+  ]
+}
